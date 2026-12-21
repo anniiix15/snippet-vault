@@ -3,20 +3,39 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const MONGODB_URI = process.env.MONGODB_URI || '';
-const DATA_FILE = path.join(__dirname, 'data.json');
 const USERS_FILE = path.join(__dirname, 'users.json');
 
 // In-memory store for active login sessions: token -> { userId, username }
 const sessions = new Map();
 
-// On startup, check if data.json and users.json exist; if not, create them with []
-if (!fs.existsSync(DATA_FILE)) {
-  fs.writeFileSync(DATA_FILE, '[]', 'utf-8');
-}
+// Connect to MongoDB using the URI stored in .env
+mongoose
+  .connect(MONGODB_URI)
+  .then(() => {
+    console.log('Connected to MongoDB');
+  })
+  .catch((err) => {
+    console.error('MongoDB connection error:', err.message);
+  });
+
+// Mongoose schema & model for code snippets (replaces data.json)
+const snippetSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true },
+  userId: { type: String, required: true, index: true },
+  title: { type: String, required: true, trim: true },
+  language: { type: String, required: true, trim: true },
+  code: { type: String, required: true },
+  createdAt: { type: String, required: true },
+});
+
+const Snippet = mongoose.model('Snippet', snippetSchema);
+
+// On startup, check if users.json exists; if not, create it with []
 if (!fs.existsSync(USERS_FILE)) {
   fs.writeFileSync(USERS_FILE, '[]', 'utf-8');
 }
@@ -173,19 +192,20 @@ app.post('/api/auth/logout', (req, res) => {
   res.json({ message: 'Logged out successfully.' });
 });
 
-// GET /api/snippets — returns only the snippets owned by the logged-in user
-app.get('/api/snippets', requireAuth, (req, res) => {
+// GET /api/snippets — returns only the snippets owned by the logged-in user from MongoDB
+app.get('/api/snippets', requireAuth, async (req, res) => {
   try {
-    const snippets = readJson(DATA_FILE);
-    const userSnippets = snippets.filter((s) => s.userId === req.user.userId);
+    const userSnippets = await Snippet.find({ userId: req.user.userId }).sort({
+      createdAt: -1,
+    });
     res.json(userSnippets);
   } catch (err) {
     res.status(500).json({ error: 'Failed to read snippets.' });
   }
 });
 
-// POST /api/snippets — validates input, attaches logged-in userId, saves, and returns 201 Created
-app.post('/api/snippets', requireAuth, (req, res) => {
+// POST /api/snippets — validates input, attaches logged-in userId, saves to MongoDB, and returns 201 Created
+app.post('/api/snippets', requireAuth, async (req, res) => {
   const { title, language, code } = req.body || {};
 
   // Validate that title, language, and code are provided and not just whitespace
@@ -199,40 +219,36 @@ app.post('/api/snippets', requireAuth, (req, res) => {
     });
   }
 
-  const newSnippet = {
-    id: Date.now().toString(),
-    userId: req.user.userId,
-    title: title.trim(),
-    language: language.trim(),
-    code: code,
-    createdAt: new Date().toISOString(),
-  };
-
   try {
-    const snippets = readJson(DATA_FILE);
-    snippets.unshift(newSnippet); // Add newest snippet to the top
-    writeJson(DATA_FILE, snippets);
+    const newSnippet = await Snippet.create({
+      id: Date.now().toString(),
+      userId: req.user.userId,
+      title: title.trim(),
+      language: language.trim(),
+      code: code,
+      createdAt: new Date().toISOString(),
+    });
+
     res.status(201).json(newSnippet);
   } catch (err) {
     res.status(500).json({ error: 'Failed to save snippet.' });
   }
 });
 
-// DELETE /api/snippets/:id — removes a snippet only if it belongs to the logged-in user
-app.delete('/api/snippets/:id', requireAuth, (req, res) => {
+// DELETE /api/snippets/:id — removes a snippet from MongoDB only if it belongs to the logged-in user
+app.delete('/api/snippets/:id', requireAuth, async (req, res) => {
   const { id } = req.params;
 
   try {
-    const snippets = readJson(DATA_FILE);
-    const updatedSnippets = snippets.filter(
-      (snippet) => !(snippet.id === id && snippet.userId === req.user.userId)
-    );
+    const deleted = await Snippet.findOneAndDelete({
+      id,
+      userId: req.user.userId,
+    });
 
-    if (updatedSnippets.length === snippets.length) {
+    if (!deleted) {
       return res.status(404).json({ error: 'Snippet not found.' });
     }
 
-    writeJson(DATA_FILE, updatedSnippets);
     res.json({ message: 'Snippet deleted successfully.', id });
   } catch (err) {
     res.status(500).json({ error: 'Failed to delete snippet.' });
